@@ -1,0 +1,29 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "app.c"
+        "board_display.c"
+        "settings.c"
+        "wifi.c"
+        "setup_portal.c"
+        "time_sync.c"
+        "quota_api.c"
+        "power.c"
+        "ui.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        quota_core
+        esp_driver_spi
+        esp_driver_ledc
+        esp_lcd
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        esp_http_server
+        esp_timer
+        esp_pm
+        nvs_flash
+        mbedtls
+        lwip
+)

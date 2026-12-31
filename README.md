@@ -1,0 +1,211 @@
+# Synthetic quota display for Smart Weather Clock (ESP32-C2)
+
+Firmware for the AliExpress "Smart Weather Clock" (item 1005011924447121, the
+Geekmagic-style 50 mm square desk clock with a 1.54-inch 240×240 screen) that
+shows two remaining Synthetic quotas, each out of 100:
+
+- **SEARCH** — remaining hourly search quota, from `search.hourly`.
+- **GENERAL** — remaining weekly plan/credit quota, from `planWeeklyLimit` (with legacy fallbacks).
+
+The screen is always visible at low brightness. Wi-Fi is powered down between polls, the CPU enters light sleep, and the whole UI shifts every 30 minutes to limit burn-in.
+
+## Hardware
+
+The board inside this clock (PCB marked v1.3 20251226) is a completely different design from the ESP32 TTGO T-Display:
+
+- **SoC:** ESP32-C2 / ESP8684 (revision 2.0), single-core RISC-V up to 120 MHz, 272 KB SRAM, Wi-Fi 4 + BLE 5.
+- **Flash:** 4 MB in-package flash, DIO, 60 MHz. The stock firmware header reports ESP32-C2, 4 MB, DIO 60 MHz, and an ESP-IDF v5.5.1 application.
+- **Crystal:** 26.000 MHz (`CONFIG_XTAL_FREQ_26=y`; the ESP32-C2 default is 40 MHz).
+- **USB-UART:** CH340C (WCH) for flashing and the serial console. It appears as `/dev/cu.usbserial-*` (or `/dev/cu.wchusbserial*`) when connected with a data-capable USB-C cable and port.
+- **Power:** USB-C 5 V only. There is **no battery**, battery sense, or ADC divider.
+- **Display:** ST7789V, 1.54-inch 240×240, SPI mode 3, 40 MHz, BGR, inverted colors, no offset/gap.
+- **Display pins:** SCLK GPIO 4, MOSI GPIO 6, DC (RS) GPIO 5, CS hardwired to GND, RST GPIO 1, backlight GPIO 18 (active low / inverted PWM).
+- **Buttons/touch:** none. Setup mode is reached through the web portal triggers described below.
+- **Wi-Fi:** 2.4 GHz station + setup SoftAP.
+
+If you see the image shifted or with wrong colors on a board revision, adjust the panel settings in `main/board_display.c`.
+
+## Versions
+
+- ESP-IDF **v6.1.1** (latest stable at implementation time).
+- RISC-V toolchain `riscv32-esp-elf` **esp-15.2.0_20251204** (the toolchain shipped with ESP-IDF v6.1.1).
+- LVGL **9.6.1** via `espressif/esp_lvgl_port` **2.9.3**.
+- `espressif/cjson` **1.7.19~2** (ESP-IDF 6 moved cJSON out of the built-in components).
+
+Versions are pinned in `main/idf_component.yml`, `components/quota_core/idf_component.yml`, and `dependencies.lock`.
+
+## Back up the stock firmware first
+
+The stock firmware is not needed for this project, and there is no OTA path back to it unless you save it. Read the full 4 MB flash before the first flash:
+
+```sh
+./tools/backup-firmware.sh /dev/cu.usbserial-XXXXXXXX
+```
+
+or manually (with the ESP-IDF environment active):
+
+```sh
+python -m esptool --chip esp32c2 --port /dev/cu.usbserial-XXXXXXXX --baud 460800 \
+  read-flash 0 0x400000 backup-smartwc.bin
+```
+
+The script checks that the dump is exactly 4,194,304 bytes and prints its SHA-256. Restore later with:
+
+```sh
+python -m esptool --chip esp32c2 --port /dev/cu.usbserial-XXXXXXXX --baud 460800 \
+  write-flash 0x0 backup-smartwc.bin
+```
+
+A known-good stock dump for the same hardware (taken with ESP-IDF v5.5.1) is also published at <https://github.com/J0k3r2k1/Smart-weather-clock>. Keep your own backup anyway: it is the only copy of your specific unit's calibration/configuration data.
+
+If no `/dev/cu.usbserial-*` node appears, check that the USB-C cable carries data (not power-only) and try another port. This board's CH340C is not visible on the USB bus at all when only power is connected.
+
+## Build and flash
+
+Install the ESP-IDF Installation Manager and ESP-IDF v6.1.1 with the ESP32-C2 toolchain:
+
+```sh
+brew tap espressif/eim
+brew install eim
+eim install -i v6.1.1 -t esp32c2
+source "$HOME/.espressif/tools/activate_idf_v6.1.1.sh"
+```
+
+If your existing ESP-IDF v6.1.1 installation was created for `esp32` only, install the RISC-V toolchain and add it to `PATH` (or re-run `eim install -i v6.1.1 -t esp32c2`):
+
+```sh
+python "$IDF_PATH/tools/idf_tools.py" install riscv32-esp-elf
+export PATH="$HOME/.espressif/tools/tools/riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin:$PATH"
+```
+
+From the project root:
+
+```sh
+idf.py set-target esp32c2
+idf.py build
+idf.py -p /dev/cu.usbserial-XXXXXXXX flash
+```
+
+The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock, and 26 MHz crystal of this board. The app partition is 3 MB, leaving 56% free for the 1.31 MB image (`partitions.csv` keeps the reference layout: NVS 0x9000, phy_init 0xf000, factory 0x10000 + 3 MB).
+
+`build/`, `sdkconfig`, and `managed_components/` are not committed. The component manager fetches the pinned dependencies on first configure/build.
+
+### Memory notes (ESP32-C2 has only 272 KB SRAM)
+
+Compared with the original ESP32 T-Display firmware, this port trims RAM use:
+
+- LVGL uses the C library allocator (`CONFIG_LV_USE_CLIB_MALLOC=y`) and a single 8-line RGB565 draw buffer (3.8 KB) instead of a double-buffered 24-line buffer.
+- The TLS receive buffer is 8 KB (`CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=8192`). That covers the ~5.6 KB certificate chain sent by `api.synthetic.new`, which negotiates TLS 1.2 with this build (TLS 1.3 is disabled).
+- Wi-Fi buffers are reduced (`STATIC_RX_BUFFER_NUM=2`, `DYNAMIC_RX/TX_BUFFER_NUM=4`, `RX_BA_WIN=4`) and TCP windows are 4 KB.
+- HTTP buffers and the response body stay at 1 KB / 512 B / 8 KB as in the reference firmware.
+
+At link time the firmware uses about 52% of the available static DRAM (`idf.py size`), leaving roughly 90 KB of heap before runtime allocations. If you add features, watch `heap after poll` in the log and heap-allocate less.
+
+## First boot and Wi-Fi/API-key setup
+
+With no saved credentials, the display enters setup mode and starts a temporary WPA2 access point:
+
+- SSID: `SyntheticQuota-XXXX`, where `XXXX` comes from the SoftAP MAC.
+- A random 10-character password is shown on the display.
+- Open `http://192.168.4.1` in a browser on the setup network (the display shows the URL too).
+- Enter the Wi-Fi SSID and password, your Synthetic API key, and the refresh interval, then select **Save and connect**.
+
+The setup network is WPA2-protected because the API key is submitted over the local HTTP page. There is intentionally no captive-portal DNS responder; use the displayed URL. Re-provisioning requires re-entering the Wi-Fi password and can leave the API-key field blank to keep the saved key.
+
+After **Save and connect**, the display stops the setup access point and switches to a connection status screen. It shows **CONNECTING**, **SYNCING CLOCK**, and **FETCHING QUOTA** while connecting, and keeps a clear error such as **WIFI ERROR** (network not found, wrong password, timeout), **CLOCK ERROR**, **CHECK API KEY**, or **OFFLINE** on screen with a short explanation. If a phone or computer still lists `SyntheticQuota-XXXX` after saving, forget that network on the client; the display is no longer broadcasting it.
+
+Credentials and the refresh interval are stored in NVS and survive reboots and power loss. Provisioning writes Wi-Fi credentials, any changed API key, and the refresh interval through one NVS handle and one commit. NVS is plain flash, not encrypted; anyone with physical access to the flash can read the saved values. No API key or Wi-Fi password is written to source, logs, or the HTML form.
+
+### Entering setup mode and erasing credentials
+
+There are no physical buttons on this clock. Setup mode starts automatically when:
+
+1. there are no saved credentials (first boot);
+2. the station fails to join the saved Wi-Fi **3 times in a row**;
+3. Synthetic rejects the saved API key (HTTP 401/403); or
+4. the clock is **power-cycled twice in a row**, unplugging each time within 10 seconds of boot (the buttonless equivalent of holding both buttons). A normal boot only clears its armed flag after 10 seconds of uptime, so ordinary power cuts do not trigger setup.
+
+When credentials already exist, the setup access point stays up for 10 minutes without activity, then shuts down and polling resumes using the existing backoff schedule. If credentials were erased or saved from the page, the portal closes immediately after the response is sent.
+
+To erase only the saved Wi-Fi SSID/password and Synthetic API key (the refresh interval is kept), use **Erase credentials** on the setup page and confirm. The setup AP stays up so new values can be entered. Deleting the NVS entries is not a secure physical wipe of flash wear-levelled pages.
+
+## Controls
+
+| Action | Result |
+| - | - |
+| No buttons / no touch | The clock is configured entirely through the setup AP page. |
+| Refresh interval | Selected in the setup page: 1 → 5 → 15 → 30 → 60 minutes (default 5). |
+| 3 consecutive Wi-Fi failures | Enter setup mode automatically. |
+| API key rejected (401/403) | Enter setup mode automatically so the key can be corrected. |
+| Two quick power cycles | Enter setup mode (unplug within 10 s of each boot, twice). |
+| Erase credentials (setup page) | Remove Wi-Fi and API key, stay in setup mode. |
+
+The selected interval persists in NVS. A manual refresh gesture does not exist on this hardware; the device polls on its schedule.
+
+## Display
+
+- When no quota has been loaded yet, the screen shows a connection status view instead of the two quota rows. This includes boot with saved credentials and the period right after setup, so connection progress and Wi-Fi/API failure reasons are visible on the display.
+- Dark background, two rows: **GENERAL** then **SEARCH**, each with a large integer (`97/100`) and a progress bar.
+- Remaining values are clamped to 0–100 and rounded to the nearest integer. A missing or invalid slot shows `--/100`.
+- Values are green at ≥ 50, amber at 20–49, and red below 20. Values kept from an earlier successful fetch are dimmed and the status line reports the failure.
+- Header shows connection state. Footer shows `Updated HH:MM UTC` and the selected interval.
+- **Burn-in mitigation:** the entire UI container cycles through six small offsets every 30 minutes. The shift is a separate radio-free wake and coalesces with a poll if both are due.
+- Backlight stays on at 18% PWM on GPIO 18 (active low). This is deliberate (the display is always visible); adjust `board_set_backlight_percent(18)` in `main/board_display.c` if needed. The LEDC timer uses the XTAL clock and the channel uses `LEDC_SLEEP_MODE_KEEP_ALIVE`, so the PWM output (and backlight) stays on while the CPU is in manual light sleep. The ESP32-C2 has no RC_FAST LEDC clock source, which is why XTAL is selected instead of the classic ESP32's RC_FAST.
+- The screen has no rotation (`swap_xy = false`) because the glass is square 240×240.
+
+## Polling, power, and network behavior
+
+Wi-Fi is a short-lived session, not a persistent connection:
+
+1. Waking from light sleep starts netif/Wi-Fi and connects using saved credentials.
+2. The first connection runs SNTP; time is resynchronized at most once per 24 hours. TLS certificate validation is always enabled and needs a valid clock.
+3. One HTTPS request fetches `GET https://api.synthetic.new/v2/quotas` with `Authorization: Bearer <key>`, `Accept: application/json`, and `Accept-Encoding: identity`.
+4. Wi-Fi is stopped and deinitialized, then pending LVGL updates are flushed synchronously (and the final SPI DMA chunk allowed to finish) before the next poll/shift deadline is armed and the CPU enters manual light sleep, so a newly completed view is visible immediately instead of waiting for the next wake.
+
+`esp_wifi_stop()` alone can leave the radio domain powered; the firmware also calls `esp_wifi_deinit()` on every session close. Bluetooth is never initialized. There is no battery measurement; the only wake source for light sleep is the timer.
+
+Scheduling:
+
+- Normal next poll: selected interval with ±10% jitter.
+- Error retry: exponential from 60 s, capped at `max(30 min, selected interval)`, plus jitter.
+- 401/403: status `CHECK KEY`, long backoff, and the setup AP opens so the key can be fixed.
+- 429: honours a numeric `Retry-After` (bounded), otherwise normal backoff.
+- Network/TLS/5xx/parse errors keep the last values as stale and report `NO WIFI`, `CLOCK ERR`, `OFFLINE`, or `API ERR`.
+- There is never more than one fetch in flight.
+
+### Quota mapping
+
+The parser accepts the fields at the JSON root or under a `data` wrapper:
+
+- Search: `search.hourly`, remaining = `(limit - requests) / limit * 100`.
+- General, in order:
+  1. `planWeeklyLimit.percentRemaining`;
+  2. `weeklyTokenLimit.percentRemaining`;
+  3. `rollingFiveHourLimit` (0 when `limited`, else `(max - remaining) / max * 100`);
+  4. `subscription`, `(limit - requests) / limit * 100`.
+
+Non-positive limits are unavailable; finite ratios are clamped to 0–100. `/quotas` requests do not consume Synthetic subscription quota, but jitter/backoff and the 1-minute minimum still avoid unnecessary requests.
+
+## Tests
+
+The pure quota parser and backoff logic have host tests using the managed cJSON source:
+
+```sh
+# Run idf.py build (or idf.py reconfigure) once first to fetch managed_components.
+cmake -S tests/host -B tests/host/build
+cmake --build tests/host/build
+ctest --test-dir tests/host/build --output-on-failure
+```
+
+Covered cases include current `planWeeklyLimit` + `search.hourly`, `data` wrappers, legacy weekly/rolling/subscription responses, missing/invalid values, rounding/clamping, invalid JSON, jitter bounds, exponential backoff caps, auth backoff, and `Retry-After`.
+
+## Limitations
+
+- No OTA update path; reflash over USB-C via the CH340C for firmware changes.
+- No buttons, touch input, or battery. Setup is reached via the automatic triggers listed above.
+- No captive-portal DNS responder; connect manually to the setup network and open `http://192.168.4.1`.
+- Changing the Wi-Fi network or API key while the saved network still works requires the two-quick-power-cycle trigger (or making the saved join fail three times).
+- Credentials are in plain NVS; physical access to flash means access to credentials.
+- Display time is UTC because no timezone/location setting is collected.
+- The ESP32-C2 has 272 KB SRAM; the firmware is tuned for it (see Memory notes). TLS 1.3 is disabled and the TLS receive buffer is 8 KB; if TLS handshakes ever fail with a fragment-size error, raise `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` in `sdkconfig.defaults` and check free heap.
+- Live end-to-end verification requires a real Wi-Fi network and Synthetic API key entered through the setup page; neither belongs in git. No serial port was exposed on the development machine used to create this repository (the USB bus showed only the hub and Ethernet adapter), so flashing and the stock-firmware read-back must be run on a host where the CH340C enumerates.
