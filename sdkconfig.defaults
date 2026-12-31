@@ -12,6 +12,8 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 CONFIG_LOG_TIMESTAMP_SOURCE_SYSTEM=y
 CONFIG_PM_ENABLE=y
+# Roll back a newly flashed OTA image if it resets before confirming boot.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # TLS requires a real clock; SNTP sets it before the first quota request.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y

@@ -90,7 +90,7 @@ idf.py -p /dev/cu.usbserial-XXXXXXXX flash
 
 `idf.py flash` uses the same esptool reset defaults as the backup script; because the board has no auto-reset wiring, keep GPIO9 held low for the flashing session and power-cycle after it finishes.
 
-The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock, and 26 MHz crystal of this board. The app partition is 3 MB, leaving 56% free for the 1.31 MB image (`partitions.csv` keeps the reference layout: NVS 0x9000, phy_init 0xf000, factory 0x10000 + 3 MB).
+The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock, and 26 MHz crystal of this board. `partitions.csv` uses an OTA layout: NVS 0x9000 + 0x6000, phy_init 0xf000 + 0x1000, otadata 0x10000 + 0x2000, ota_0 0x20000 + 0x1f0000, ota_1 0x210000 + 0x1f0000. `idf.py flash` writes `ota_data_initial.bin` at 0x10000 and the app at 0x20000 (ota_0); each OTA slot is ~1.94 MB, leaving 31% free for the ~1.33 MB image.
 
 `build/`, `sdkconfig`, and `managed_components/` are not committed. The component manager fetches the pinned dependencies on first configure/build.
 
@@ -131,7 +131,7 @@ There are no physical buttons on this clock. Setup mode starts automatically whe
 
 When credentials already exist, the setup access point stays up for 10 minutes without activity, then shuts down and polling resumes using the existing backoff schedule. If credentials were erased or saved from the page, the portal closes immediately after the response is sent.
 
-To erase only the saved Wi-Fi SSID/password and Synthetic API key (the refresh interval is kept), use **Erase credentials** on the setup page and confirm. The setup AP stays up so new values can be entered. Deleting the NVS entries is not a secure physical wipe of flash wear-levelled pages.
+To erase only the saved Wi-Fi SSID/password and Synthetic API key (the refresh interval is kept), use **Erase credentials** on the setup page and confirm. When a Synthetic API key is saved, erasing also requires entering that key, so someone who only has the setup AP password cannot drop the key gate described below. The setup AP stays up so new values can be entered. Deleting the NVS entries is not a secure physical wipe of flash wear-levelled pages.
 
 ## Controls
 
@@ -142,9 +142,32 @@ To erase only the saved Wi-Fi SSID/password and Synthetic API key (the refresh i
 | 3 consecutive Wi-Fi failures | Enter setup mode automatically. |
 | API key rejected (401/403) | Enter setup mode automatically so the key can be corrected. |
 | Two quick power cycles | Enter setup mode (unplug within 10 s of each boot, twice). |
-| Erase credentials (setup page) | Remove Wi-Fi and API key, stay in setup mode. |
+| Erase credentials (setup page) | Remove Wi-Fi and API key, stay in setup mode (saved API key required). |
+| Download firmware (setup page) | Download the running app image (`firmware.bin`) — never NVS or credentials. |
+| Upload firmware (setup page) | Verify and flash a `.bin` into the inactive OTA slot, then reboot (saved API key required). |
 
 The selected interval persists in NVS. A manual refresh gesture does not exist on this hardware; the device polls on its schedule.
+
+## Firmware dump and wireless updates (OTA)
+
+After the first UART flash, the firmware can be downloaded and updated entirely over the setup access point — no UART adapter needed:
+
+1. Enter setup mode (first boot, 3 failed joins, rejected API key, or **two quick power cycles**).
+2. Join `SyntheticQuota-XXXX` with the WPA2 password shown on the clock.
+3. Open `http://192.168.4.1`.
+4. Use the **Firmware** section at the bottom of the page:
+   - **Download firmware.bin** serves only the currently running app partition (`esp_ota_get_running_partition()`), trimmed to the image length from `esp_image_get_metadata()`. It contains no Wi-Fi password, Synthetic API key, NVS, bootloader, partition table, or otadata. The same file can be uploaded back via OTA.
+   - **Upload firmware** sends the `.bin` as a raw POST body to `/ota`. The device writes it to the inactive OTA slot with `esp_ota_begin`/`esp_ota_write`/`esp_ota_end`, verifies the image (ESP32-C2 chip ID, segments, checksum, hash), calls `esp_ota_set_boot_partition`, replies, and restarts. NVS credentials and the refresh interval are left untouched.
+
+### Firmware access control and credentials
+
+- The firmware endpoints only run while the setup AP is active; there is no OTA server while the clock is polling normally. A normal running clock can be forced into setup mode with the two-quick-power-cycle gesture.
+- The setup AP is WPA2 with a random 10-character password shown only on the clock's display. Joining it requires seeing the display or knowing that password.
+- **OTA upload requires the saved Synthetic API key.** The key is entered in the Firmware section, sent as an `X-OTA-Key` header over the WPA2 AP, compared on-device with the key saved in NVS, and never rendered back into the page. If no API key is saved yet (first boot) there are no credentials to protect, so upload is allowed without one. This stops someone who only has the setup AP password from flashing arbitrary firmware that reads NVS and exfiltrates the Wi-Fi password or API key.
+- **Erase credentials** also requires the saved API key when one exists, so it cannot be used to drop the key gate and then flash without it.
+- The firmware dump endpoint never touches NVS (0x9000–0xf000) or any other partition; it reads only the running app slot. Even so, the program image itself contains no credentials because the firmware never bakes them in.
+- OTA rollback is enabled (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`): a newly uploaded image is pending until it starts and calls `esp_ota_mark_app_valid_cancel_rollback()` at boot. If it resets/crashes before reaching that point, the bootloader rolls back to the previous slot on the next restart.
+- Physical access to the flash still reveals credentials: NVS is plain flash, and the unpopulated CH340C/UART0 pads or direct flash access remain available to someone with the board in hand. The wireless controls are not a substitute for flash encryption.
 
 ## Display
 
@@ -205,7 +228,9 @@ Covered cases include current `planWeeklyLimit` + `search.hourly`, `data` wrappe
 
 ## Limitations
 
-- No OTA update path; firmware changes require reflashing over UART0 with an external 3.3 V USB-UART adapter (USB-C is power-only on units without the CH340C).
+- The first flash and bootloader recovery still require UART0 (external 3.3 V USB-UART adapter, GPIO20 TX / GPIO19 RX, GPIO9 low + GPIO8 high for download mode); USB-C is power-only on units without the CH340C. After that, app firmware can be dumped and updated over the setup AP.
+- OTA is only served from the setup access point, not while the clock is connected to your home Wi-Fi. Enter setup mode with the two-quick-power-cycle gesture to dump or update firmware.
+- OTA overwrites only the app slot, not the bootloader or partition table; a bad bootloader still needs UART.
 - No buttons, touch input, or battery. Setup is reached via the automatic triggers listed above.
 - No captive-portal DNS responder; connect manually to the setup network and open `http://192.168.4.1`.
 - Changing the Wi-Fi network or API key while the saved network still works requires the two-quick-power-cycle trigger (or making the saved join fail three times).

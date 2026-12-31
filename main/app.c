@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -342,6 +343,9 @@ void app_run(void)
 {
     ESP_ERROR_CHECK(settings_init());
     ESP_LOGI(TAG, "booting Synthetic quota display (Smart Weather Clock, ESP32-C2)");
+    /* A freshly OTA-updated image is pending until it reaches this point; any
+     * reboot before this call makes the bootloader roll back to the old slot. */
+    esp_ota_mark_app_valid_cancel_rollback();
     settings_load(&s_ctx.settings);
     bool boot_cycle_setup = settings_boot_cycle_check();
 

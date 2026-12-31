@@ -6,10 +6,15 @@
 #include <string.h>
 
 #include "esp_http_server.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 
 #include "ui.h"
 #include "wifi.h"
@@ -192,7 +197,40 @@ static void send_index_page(httpd_req_t *req)
         "<div class=\"danger\"><p class=\"note\">Erase saved Wi-Fi and API credentials and "
         "stay in setup mode.</p>"
         "<form method=\"get\" action=\"/erase\"><button type=\"submit\">Erase credentials</button>"
-        "</form></div></body></html>");
+        "</form></div>"
+        "<div class=\"danger\"><h2>Firmware</h2>"
+        "<p class=\"note\">Download the running application image. It contains no Wi-Fi or "
+        "API credentials; credentials stay in NVS and are never included.</p>"
+        "<p><a href=\"/firmware.bin\">Download firmware.bin</a></p>"
+        "<p class=\"note\">Upload a new firmware image over this setup network. ");
+    if (has_key) {
+        httpd_resp_sendstr_chunk(req, "Enter the saved Synthetic API key to authorize the update; ");
+    }
+    httpd_resp_sendstr_chunk(req,
+        "the key is verified on the clock and never rendered in this page.</p>"
+        "<label for=\"fw_file\">Firmware image (.bin)</label>"
+        "<input id=\"fw_file\" type=\"file\" accept=\".bin,application/octet-stream\">"
+        "<label for=\"ota_key\">Authorization key</label>"
+        "<input id=\"ota_key\" type=\"password\" maxlength=\"256\" autocomplete=\"off\" "
+        "placeholder=\"");
+    httpd_resp_sendstr_chunk(req, has_key ? "Saved Synthetic API key" : "No API key saved; leave blank");
+    httpd_resp_sendstr_chunk(req,
+        "\">"
+        "<button type=\"button\" id=\"ota_btn\">Upload firmware</button>"
+        "<p id=\"ota_status\" class=\"note\"></p>"
+        "<script>"
+        "document.getElementById('ota_btn').addEventListener('click',async()=>{"
+        "const f=document.getElementById('fw_file').files[0];"
+        "const k=document.getElementById('ota_key').value.trim();"
+        "const s=document.getElementById('ota_status');"
+        "if(!f){s.textContent='Choose a firmware .bin file first.';return;}"
+        "s.textContent='Uploading and verifying...';"
+        "try{const h={};if(k)h['X-OTA-Key']=k;"
+        "const r=await fetch('/ota',{method:'POST',headers:h,body:f});"
+        "if(!r.ok){s.textContent='Update failed (HTTP '+r.status+').';return;}"
+        "s.textContent='Update accepted. The clock is restarting; this setup network will disappear.';"
+        "}catch(e){s.textContent='Upload interrupted: '+e;}});"
+        "</script></div></body></html>");
     httpd_resp_sendstr_chunk(req, NULL);
 }
 
@@ -403,19 +441,62 @@ static esp_err_t handle_save(httpd_req_t *req)
 
 static esp_err_t handle_erase_confirm(httpd_req_t *req)
 {
+    app_settings_t settings;
+    settings_load(&settings);
+    bool needs_key = settings_has_api_key(&settings);
+    memset(settings.api_key, 0, sizeof(settings.api_key));
     send_message_page(req, "Erase credentials?",
-                      "This removes the saved Wi-Fi SSID/password and Synthetic API key from the clock. "
-                      "The refresh interval is kept.",
-                      "<form method=\"post\" action=\"/erase\">"
-                      "<button type=\"submit\" style=\"margin-top:1rem;padding:.7rem 1rem;border:0;"
-                      "border-radius:6px;background:#7f1d1d;color:#fecaca;font-weight:700\">"
-                      "Erase credentials</button></form>"
-                      "<p><a href=\"/\">Cancel</a></p>");
+                      needs_key
+                          ? "This removes the saved Wi-Fi SSID/password and Synthetic API key from "
+                            "the clock. The refresh interval is kept. Enter the saved Synthetic API "
+                            "key to confirm."
+                          : "This removes the saved Wi-Fi SSID/password from the clock. "
+                            "The refresh interval is kept.",
+                      needs_key
+                          ? "<form method=\"post\" action=\"/erase\">"
+                            "<label for=\"erase_key\">Synthetic API key</label>"
+                            "<input id=\"erase_key\" type=\"password\" name=\"erase_key\" "
+                            "maxlength=\"256\" autocomplete=\"off\" style=\"width:100%;box-sizing:border-box;"
+                            "padding:.6rem;border-radius:6px;border:1px solid #374151;"
+                            "background:#030712;color:#fff;font-size:1rem\">"
+                            "<button type=\"submit\" style=\"margin-top:1rem;padding:.7rem 1rem;border:0;"
+                            "border-radius:6px;background:#7f1d1d;color:#fecaca;font-weight:700\">"
+                            "Erase credentials</button></form>"
+                            "<p><a href=\"/\">Cancel</a></p>"
+                          : "<form method=\"post\" action=\"/erase\">"
+                            "<button type=\"submit\" style=\"margin-top:1rem;padding:.7rem 1rem;border:0;"
+                            "border-radius:6px;background:#7f1d1d;color:#fecaca;font-weight:700\">"
+                            "Erase credentials</button></form>"
+                            "<p><a href=\"/\">Cancel</a></p>");
     return ESP_OK;
 }
 
 static esp_err_t handle_erase(httpd_req_t *req)
 {
+    app_settings_t current;
+    settings_load(&current);
+    bool needs_key = settings_has_api_key(&current);
+    if (needs_key) {
+        char body[1024];
+        char provided[SETTINGS_API_KEY_MAX + 1] = {0};
+        bool ok = read_form_body(req, body, sizeof(body)) &&
+                  form_get(body, "erase_key", provided, sizeof(provided)) &&
+                  strcmp(provided, current.api_key) == 0;
+        memset(body, 0, sizeof(body));
+        memset(provided, 0, sizeof(provided));
+        memset(current.api_key, 0, sizeof(current.api_key));
+        if (!ok) {
+            ESP_LOGW(TAG, "credential erase rejected: missing or wrong authorization key");
+            httpd_resp_set_status(req, "401 Unauthorized");
+            send_message_page(req, "Not authorized",
+                              "Enter the saved Synthetic API key to erase credentials.",
+                              "<p><a href=\"/erase\">Back</a></p>");
+            return ESP_OK;
+        }
+    } else {
+        memset(current.api_key, 0, sizeof(current.api_key));
+    }
+
     esp_err_t err = settings_clear_credentials();
     if (err != ESP_OK) {
         send_message_page(req, "Could not erase", "The credentials could not be erased. Try again.", NULL);
@@ -436,6 +517,172 @@ static esp_err_t handle_favicon(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
+static esp_err_t handle_firmware_download(httpd_req_t *req)
+{
+    const esp_partition_t *part = esp_ota_get_running_partition();
+    if (part == NULL) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        send_message_page(req, "Firmware unavailable",
+                          "Could not locate the running app partition.", NULL);
+        return ESP_OK;
+    }
+
+    esp_partition_pos_t pos = {
+        .offset = part->address,
+        .size = part->size,
+    };
+    esp_image_metadata_t meta;
+    size_t image_len = part->size;
+    if (esp_image_get_metadata(&pos, &meta) == ESP_OK &&
+        meta.image_len > 0 && meta.image_len <= part->size) {
+        image_len = meta.image_len;
+    }
+
+    ESP_LOGI(TAG, "serving app image from %s (%u bytes)", part->label, (unsigned)image_len);
+    send_no_store(req);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition",
+                       "attachment; filename=\"synthetic-quota-clock.bin\"");
+
+    static uint8_t s_dump_buf[1024];
+    size_t offset = 0;
+    while (offset < image_len) {
+        size_t chunk = image_len - offset;
+        if (chunk > sizeof(s_dump_buf)) {
+            chunk = sizeof(s_dump_buf);
+        }
+        if (esp_partition_read(part, offset, s_dump_buf, chunk) != ESP_OK) {
+            ESP_LOGE(TAG, "app image read failed at 0x%x", (unsigned)offset);
+            httpd_resp_send_chunk(req, NULL, 0);
+            return ESP_FAIL;
+        }
+        if (httpd_resp_send_chunk(req, (const char *)s_dump_buf, chunk) != ESP_OK) {
+            return ESP_FAIL;
+        }
+        offset += chunk;
+    }
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+static bool ota_authorized(httpd_req_t *req)
+{
+    app_settings_t settings;
+    if (settings_load(&settings) != ESP_OK || !settings_has_api_key(&settings)) {
+        return true; /* No saved secret to protect yet. */
+    }
+
+    size_t key_len = httpd_req_get_hdr_value_len(req, "X-OTA-Key");
+    if (key_len == 0 || key_len > SETTINGS_API_KEY_MAX) {
+        memset(settings.api_key, 0, sizeof(settings.api_key));
+        return false;
+    }
+    char key[SETTINGS_API_KEY_MAX + 1];
+    if (httpd_req_get_hdr_value_str(req, "X-OTA-Key", key, sizeof(key)) != ESP_OK) {
+        memset(settings.api_key, 0, sizeof(settings.api_key));
+        return false;
+    }
+    bool ok = key_len == strlen(settings.api_key) &&
+              memcmp(key, settings.api_key, key_len) == 0;
+    memset(key, 0, sizeof(key));
+    memset(settings.api_key, 0, sizeof(settings.api_key));
+    return ok;
+}
+
+static esp_err_t handle_ota_upload(httpd_req_t *req)
+{
+    if (!ota_authorized(req)) {
+        ESP_LOGW(TAG, "OTA upload rejected: missing or wrong authorization key");
+        httpd_resp_set_status(req, "401 Unauthorized");
+        send_message_page(req, "Not authorized",
+                          "Enter the saved Synthetic API key to authorize the firmware update.", NULL);
+        return ESP_OK;
+    }
+
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (part == NULL) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        send_message_page(req, "Update unavailable",
+                          "No inactive OTA partition is available.", NULL);
+        return ESP_OK;
+    }
+    if (req->content_len == 0 || req->content_len > part->size) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        send_message_page(req, "Image rejected",
+                          "The uploaded file is empty or larger than the OTA partition.", NULL);
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "OTA upload start: %u bytes into %s", (unsigned)req->content_len, part->label);
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = esp_ota_begin(part, req->content_len, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        send_message_page(req, "Update failed", "Could not prepare the OTA partition.", NULL);
+        return ESP_OK;
+    }
+
+    static uint8_t s_ota_buf[1024];
+    size_t remaining = req->content_len;
+    int timeouts = 0;
+    while (remaining > 0) {
+        size_t want = remaining < sizeof(s_ota_buf) ? remaining : sizeof(s_ota_buf);
+        int n = httpd_req_recv(req, (char *)s_ota_buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts > 12) {
+                n = 0;
+            } else {
+                continue;
+            }
+        }
+        if (n <= 0) {
+            ESP_LOGW(TAG, "OTA upload interrupted with %u bytes left", (unsigned)remaining);
+            esp_ota_abort(handle);
+            httpd_resp_set_status(req, "400 Bad Request");
+            send_message_page(req, "Upload interrupted",
+                              "The firmware upload did not complete.", NULL);
+            return ESP_OK;
+        }
+        timeouts = 0;
+        err = esp_ota_write(handle, s_ota_buf, (size_t)n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
+            esp_ota_abort(handle);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            send_message_page(req, "Update failed",
+                              "Could not write the firmware to flash.", NULL);
+            return ESP_OK;
+        }
+        remaining -= (size_t)n;
+    }
+
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "OTA image rejected: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "400 Bad Request");
+        send_message_page(req, "Image rejected",
+                          "The uploaded file is not a valid firmware image for this clock.", NULL);
+        return ESP_OK;
+    }
+    err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        send_message_page(req, "Update failed",
+                          "Could not mark the new firmware for boot.", NULL);
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "OTA image verified; rebooting into %s", part->label);
+    send_message_page(req, "Firmware updated",
+                      "The new firmware was verified. The clock is restarting now; the setup "
+                      "network will disappear.", NULL);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+    return ESP_OK;
+}
+
 static bool register_handlers(void)
 {
     static const httpd_uri_t handlers[] = {
@@ -444,6 +691,8 @@ static bool register_handlers(void)
         {.uri = "/erase", .method = HTTP_GET, .handler = handle_erase_confirm},
         {.uri = "/erase", .method = HTTP_POST, .handler = handle_erase},
         {.uri = "/favicon.ico", .method = HTTP_GET, .handler = handle_favicon},
+        {.uri = "/firmware.bin", .method = HTTP_GET, .handler = handle_firmware_download},
+        {.uri = "/ota", .method = HTTP_POST, .handler = handle_ota_upload},
     };
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
         esp_err_t err = httpd_register_uri_handler(s_server, &handlers[i]);
@@ -474,7 +723,7 @@ setup_result_t setup_portal_run(bool first_boot, app_settings_t *updated)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 10;
     config.max_open_sockets = 3; /* LWIP_MAX_SOCKETS (6) minus HTTPD's 3 internal sockets */
     config.lru_purge_enable = true;
     err = httpd_start(&s_server, &config);

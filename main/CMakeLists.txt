@@ -23,6 +23,9 @@ idf_component_register(
         esp_http_server
         esp_timer
         esp_pm
+        app_update
+        bootloader_support
+        esp_partition
         nvs_flash
         mbedtls
         lwip
