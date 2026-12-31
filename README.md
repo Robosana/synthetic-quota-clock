@@ -16,7 +16,9 @@ The board inside this clock (PCB marked v1.3 20251226) is a completely different
 - **SoC:** ESP32-C2 / ESP8684 (revision 2.0), single-core RISC-V up to 120 MHz, 272 KB SRAM, Wi-Fi 4 + BLE 5.
 - **Flash:** 4 MB in-package flash, DIO, 60 MHz. The stock firmware header reports ESP32-C2, 4 MB, DIO 60 MHz, and an ESP-IDF v5.5.1 application.
 - **Crystal:** 26.000 MHz (`CONFIG_XTAL_FREQ_26=y`; the ESP32-C2 default is 40 MHz).
-- **USB-UART:** CH340C (WCH) for flashing and the serial console. It appears as `/dev/cu.usbserial-*` (or `/dev/cu.wchusbserial*`) when connected with a data-capable USB-C cable and port.
+- **USB-C / USB-UART:** power only on current units. The PCB has a CH340C footprint, but the chip is **not populated** (cost-saving revision) and the ESP32-C2 has no USB peripheral. Flashing, the serial console, and the stock-firmware backup therefore need an external **3.3 V USB-UART adapter** connected to the UART0 pads.
+- **UART0 pads:** TX = GPIO20, RX = GPIO19, plus GND (and 3V3 if the clock is not powered from USB-C). Wire GPIO20 → adapter RXD, GPIO19 → adapter TXD, GND ↔ GND; never use 5 V TTL levels. The firmware console runs at 115200 baud, but the ROM boot log appears at 74880 baud because the ROM assumes a 40 MHz crystal with the fitted 26 MHz part; esptool detects and compensates for this automatically.
+- **Download mode:** GPIO9 is the boot-mode strap (weak pull-up; low = download boot) and GPIO8 must be high while GPIO9 is low at reset. There is no onboard BOOT button or auto-reset transistor, so hold GPIO9 to GND while resetting/power-cycling the chip, then release it (or keep GPIO9 low for the whole flash session).
 - **Power:** USB-C 5 V only. There is **no battery**, battery sense, or ADC divider.
 - **Display:** ST7789V, 1.54-inch 240×240, SPI mode 3, 40 MHz, BGR, inverted colors, no offset/gap.
 - **Display pins:** SCLK GPIO 4, MOSI GPIO 6, DC (RS) GPIO 5, CS hardwired to GND, RST GPIO 1, backlight GPIO 18 (active low / inverted PWM).
@@ -36,7 +38,7 @@ Versions are pinned in `main/idf_component.yml`, `components/quota_core/idf_comp
 
 ## Back up the stock firmware first
 
-The stock firmware is not needed for this project, and there is no OTA path back to it unless you save it. Read the full 4 MB flash before the first flash:
+The stock firmware is not needed for this project, and there is no OTA path back to it unless you save it. Because the CH340C is unpopulated, first connect a 3.3 V USB-UART adapter to the UART0 pads (GPIO20 TX → adapter RXD, GPIO19 RX → adapter TXD, GND ↔ GND), put the ESP32-C2 into download mode (GPIO9 to GND, GPIO8 high, reset/power-cycle, then release GPIO9), and find the adapter's port (`/dev/cu.usbserial-*`, `/dev/cu.usbmodem*`, or `/dev/cu.SLAB_USBtoUART*`). Then read the full 4 MB flash before the first flash:
 
 ```sh
 ./tools/backup-firmware.sh /dev/cu.usbserial-XXXXXXXX
@@ -56,9 +58,9 @@ python -m esptool --chip esp32c2 --port /dev/cu.usbserial-XXXXXXXX --baud 460800
   write-flash 0x0 backup-smartwc.bin
 ```
 
-A known-good stock dump for the same hardware (taken with ESP-IDF v5.5.1) is also published at <https://github.com/J0k3r2k1/Smart-weather-clock>. Keep your own backup anyway: it is the only copy of your specific unit's calibration/configuration data.
+The chip stays in download mode after a manual flash until it is reset or power-cycled, so unplug GPIO9 from GND and power-cycle to boot the new firmware.
 
-If no `/dev/cu.usbserial-*` node appears, check that the USB-C cable carries data (not power-only) and try another port. This board's CH340C is not visible on the USB bus at all when only power is connected.
+A known-good stock dump for the same hardware (taken with ESP-IDF v5.5.1) is also published at <https://github.com/J0k3r2k1/Smart-weather-clock>. Keep your own backup anyway: it is the only copy of your specific unit's calibration/configuration data.
 
 ## Build and flash
 
@@ -78,13 +80,15 @@ python "$IDF_PATH/tools/idf_tools.py" install riscv32-esp-elf
 export PATH="$HOME/.espressif/tools/tools/riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin:$PATH"
 ```
 
-From the project root:
+From the project root (with the 3.3 V USB-UART adapter on UART0 and the chip in download mode, as described above):
 
 ```sh
 idf.py set-target esp32c2
 idf.py build
 idf.py -p /dev/cu.usbserial-XXXXXXXX flash
 ```
+
+`idf.py flash` uses the same esptool reset defaults as the backup script; because the board has no auto-reset wiring, keep GPIO9 held low for the flashing session and power-cycle after it finishes.
 
 The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock, and 26 MHz crystal of this board. The app partition is 3 MB, leaving 56% free for the 1.31 MB image (`partitions.csv` keeps the reference layout: NVS 0x9000, phy_init 0xf000, factory 0x10000 + 3 MB).
 
@@ -201,11 +205,11 @@ Covered cases include current `planWeeklyLimit` + `search.hourly`, `data` wrappe
 
 ## Limitations
 
-- No OTA update path; reflash over USB-C via the CH340C for firmware changes.
+- No OTA update path; firmware changes require reflashing over UART0 with an external 3.3 V USB-UART adapter (USB-C is power-only on units without the CH340C).
 - No buttons, touch input, or battery. Setup is reached via the automatic triggers listed above.
 - No captive-portal DNS responder; connect manually to the setup network and open `http://192.168.4.1`.
 - Changing the Wi-Fi network or API key while the saved network still works requires the two-quick-power-cycle trigger (or making the saved join fail three times).
 - Credentials are in plain NVS; physical access to flash means access to credentials.
 - Display time is UTC because no timezone/location setting is collected.
 - The ESP32-C2 has 272 KB SRAM; the firmware is tuned for it (see Memory notes). TLS 1.3 is disabled and the TLS receive buffer is 8 KB; if TLS handshakes ever fail with a fragment-size error, raise `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` in `sdkconfig.defaults` and check free heap.
-- Live end-to-end verification requires a real Wi-Fi network and Synthetic API key entered through the setup page; neither belongs in git. No serial port was exposed on the development machine used to create this repository (the USB bus showed only the hub and Ethernet adapter), so flashing and the stock-firmware read-back must be run on a host where the CH340C enumerates.
+- Live end-to-end verification requires a real Wi-Fi network and Synthetic API key entered through the setup page; neither belongs in git. The stock-firmware read-back and flashing were not executed on the development machine used to create this repository because the unit has no populated CH340C and no external USB-UART adapter was attached; run `tools/backup-firmware.sh` first on the host with the adapter connected.
