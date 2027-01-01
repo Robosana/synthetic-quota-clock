@@ -95,6 +95,17 @@ The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock
 
 `build/`, `sdkconfig`, and `managed_components/` are not committed. The component manager fetches the pinned dependencies on first configure/build.
 
+### Tiny UART bootstrap loader (for unreliable serial links)
+
+On boards with marginal jumper-wire UART connections and no auto-reset wiring, pushing the ~1.33 MB app over UART is slow and fragile. `bootstrap/` is a ~640 KB loader that contains only the Wi-Fi AP, HTTP server, and `esp_ota` — no display, TLS, or LVGL code:
+
+1. Build it: `cd bootstrap && idf.py build`.
+2. Enter download mode (GPIO9 held low) and run `tools/flash-bootstrap.sh /dev/cu.usbserial-0001`. The script uses the ROM loader (`--no-stub`, whose sync is far more reliable than the stub upload here), writes in 64 KB chunks with retries, and verifies every chunk by reading it back. It also wipes the stock NVS region.
+3. Release GPIO9 and power-cycle. The clock starts an **open** `SyntheticQuota-XXXX` AP serving `http://192.168.4.1/`.
+4. Join that network and upload `build/synthetic_quota_clock.bin` in the page. The loader writes the inactive OTA slot, verifies the image, switches the boot slot, and reboots into the real firmware.
+
+The bootstrap holds no Wi-Fi or API credentials. Its access point is open so no display is needed to read a password; install the real firmware promptly. Once the real firmware runs, setup mode is WPA2 as described below.
+
 ### Memory notes (ESP32-C2 has only 272 KB SRAM)
 
 Compared with the original ESP32 T-Display firmware, this port trims RAM use:
