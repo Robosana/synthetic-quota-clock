@@ -33,8 +33,15 @@ if ! "$PYTHON" -m esptool version >/dev/null 2>&1; then
 fi
 
 OUT="backup-smartwc-$(date +%Y%m%d-%H%M%S).bin"
+# The board has no auto-reset wiring: default to no-reset so the chip stays
+# in the download mode entered manually via GPIO9. Override ESPTOOL_BEFORE /
+# ESPTOOL_AFTER / BAUD if your adapter has DTR/RTS wired.
+ESPTOOL_BEFORE="${ESPTOOL_BEFORE:-no-reset}"
+ESPTOOL_AFTER="${ESPTOOL_AFTER:-no-reset}"
+BAUD="${BAUD:-230400}"
 echo "Reading 4 MB flash from $PORT into $OUT ..."
-"$PYTHON" -m esptool --chip esp32c2 --port "$PORT" --baud 460800 read-flash 0 0x400000 "$OUT"
+"$PYTHON" -m esptool --chip esp32c2 --port "$PORT" --baud "$BAUD" \
+    --before "$ESPTOOL_BEFORE" --after "$ESPTOOL_AFTER" read-flash 0 0x400000 "$OUT"
 SIZE=$(wc -c < "$OUT" | tr -d ' ')
 if [ "$SIZE" -ne 4194304 ]; then
     echo "Backup size is $SIZE bytes, expected 4194304. Do not flash over it!" >&2
@@ -47,4 +54,4 @@ else
     sha256sum "$OUT"
 fi
 echo "Restore with:"
-echo "  $PYTHON -m esptool --chip esp32c2 --port $PORT --baud 460800 write-flash 0x0 $OUT"
+echo "  $PYTHON -m esptool --chip esp32c2 --port $PORT --baud $BAUD --before $ESPTOOL_BEFORE --after $ESPTOOL_AFTER write-flash 0x0 $OUT"
