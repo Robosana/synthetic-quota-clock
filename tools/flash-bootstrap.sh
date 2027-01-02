@@ -1,15 +1,24 @@
 #!/bin/sh
-# Flash the tiny OTA bootstrap loader (bootstrap/build) over UART0 instead of the
-# full 1.4 MB firmware. The bootstrap is ~640 KB, brings up an open
-# "SyntheticQuota-XXXX" access point and a one-page upload form, so the real
-# firmware can then be installed over Wi-Fi with no further UART writes.
+# Flash the new partition layout, the stage-1 factory recovery agent and the
+# main firmware over UART0. Mirrors the final layout:
+#
+#   0x0       bootloader (main project build, rollback enabled)
+#   0x8000    partition table (new layout, stage1/main/partition_table.bin)
+#   0x10000   otadata (seq=2 -> ota_1, stage1/main/ota_data.bin)
+#   0x20000   factory: stage1 recovery agent (stage1/build/quota_stage1.bin)
+#   0x260000  ota_1: main firmware (build/synthetic_quota_clock.bin)
+#
+# With LAYOUT_ONLY=1 the script only erases NVS/phy_init and writes the
+# partition table and otadata (about 11 KB). That is the minimal write needed
+# to boot an already-present main image at 0x260000 (or fall back to the
+# factory agent at 0x20000).
 #
 # The board has no auto-reset wiring and the dupont-wire UART link is marginal:
 # this script uses the ROM loader (--no-stub), writes in small retried chunks
 # and verifies each chunk by reading it back.
 #
 # Prerequisites:
-#   - bootstrap built (cd bootstrap && idf.py build)
+#   - images built (idf.py build in ., stage1, bootstrap)
 #   - clock in download mode (GPIO9 held low at reset)
 #   - an external 3.3 V USB-UART adapter on UART0 (GPIO20 TX, GPIO19 RX, GND)
 #
@@ -38,7 +47,9 @@ if ! "$PYTHON" -m esptool version >/dev/null 2>&1; then
 fi
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-B=$ROOT/bootstrap/build
+MAIN=$ROOT/build
+S1=$ROOT/stage1/build
+LAYOUT_ONLY="${LAYOUT_ONLY:-0}"
 BAUD="${BAUD:-115200}"
 CHUNK="${CHUNK:-65536}"
 TRIES="${TRIES:-20}"
@@ -46,10 +57,17 @@ WORK="${WORK:-/tmp/flash-bootstrap.$$}"
 mkdir -p "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
-for f in "$B/bootloader/bootloader.bin" "$B/partition_table/partition-table.bin" \
-         "$B/ota_data_initial.bin" "$B/quota_ota_bootstrap.bin"; do
-    [ -f "$f" ] || { echo "Missing $f - build the bootstrap first (cd bootstrap && idf.py build)" >&2; exit 1; }
+PT="$ROOT/stage1/main/partition_table.bin"
+OTADATA="$ROOT/stage1/main/ota_data.bin"
+for f in "$PT" "$OTADATA"; do
+    [ -f "$f" ] || { echo "Missing $f" >&2; exit 1; }
 done
+if [ "$LAYOUT_ONLY" != "1" ]; then
+    for f in "$MAIN/bootloader/bootloader.bin" "$S1/quota_stage1.bin" \
+             "$MAIN/synthetic_quota_clock.bin"; do
+        [ -f "$f" ] || { echo "Missing $f - build main and stage1 first" >&2; exit 1; }
+    done
+fi
 
 esp() {
     "$PYTHON" -m esptool --chip esp32c2 --no-stub --port "$PORT" --baud "$BAUD" \
@@ -106,13 +124,20 @@ write_image() {
     done
 }
 
-# Wipe stock NVS (saved Wi-Fi SSID/password) and phy_init first.
+# Wipe NVS and phy_init first.
 retry_cmd "erase NVS/phy" erase-region 0x9000 0x7000
-write_image 0x0 "$B/bootloader/bootloader.bin"
-write_image 0x8000 "$B/partition_table/partition-table.bin"
-write_image 0x10000 "$B/ota_data_initial.bin"
-write_image 0x20000 "$B/quota_ota_bootstrap.bin"
+if [ "$LAYOUT_ONLY" = "1" ]; then
+    write_image 0x10000 "$OTADATA"
+    write_image 0x8000 "$PT"
+    echo "Layout written and verified (otadata selects ota_1 at 0x260000)."
+    echo "Release GPIO9 and power-cycle the clock."
+    exit 0
+fi
+write_image 0x0 "$MAIN/bootloader/bootloader.bin"
+write_image 0x10000 "$OTADATA"
+write_image 0x20000 "$S1/quota_stage1.bin"
+write_image 0x260000 "$MAIN/synthetic_quota_clock.bin"
+write_image 0x8000 "$PT"
 
-echo "Bootstrap flashed and verified."
-echo "Release GPIO9, power-cycle the clock, join the open SyntheticQuota-XXXX AP"
-echo "and upload build/synthetic_quota_clock.bin at http://192.168.4.1/"
+echo "New layout, factory agent and main firmware flashed and verified."
+echo "Release GPIO9 and power-cycle the clock."
