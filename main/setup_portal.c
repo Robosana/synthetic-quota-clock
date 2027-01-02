@@ -16,6 +16,8 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 
+#include "qflash.h"
+#include "recovery.h"
 #include "ui.h"
 #include "wifi.h"
 
@@ -31,6 +33,12 @@ static const int64_t BURNIN_INTERVAL_US = 30LL * 60 * 1000 * 1000;
 static httpd_handle_t s_server;
 static EventGroupHandle_t s_events;
 static wifi_ap_info_t s_ap;
+
+static bool s_ota_active;
+static esp_ota_handle_t s_ota_handle;
+static const esp_partition_t *s_ota_part;
+static size_t s_ota_size;
+static size_t s_ota_received;
 
 typedef struct {
     char ssid[SETTINGS_WIFI_SSID_MAX + 1];
@@ -230,7 +238,13 @@ static void send_index_page(httpd_req_t *req)
         "if(!r.ok){s.textContent='Update failed (HTTP '+r.status+').';return;}"
         "s.textContent='Update accepted. The clock is restarting; this setup network will disappear.';"
         "}catch(e){s.textContent='Upload interrupted: '+e;}});"
-        "</script></div></body></html>");
+        "</script></div>"
+        "<div class=\"danger\"><h2>Recovery</h2>"
+        "<p class=\"note\">Reset the boot selector and restart into the factory recovery "
+        "firmware (open Wi-Fi AP with HTTP and UDP recovery).</p>"
+        "<form method=\"post\" action=\"/recover\">"
+        "<button type=\"submit\">Reboot to recovery</button></form></div>"
+        "</body></html>");
     httpd_resp_sendstr_chunk(req, NULL);
 }
 
@@ -589,6 +603,97 @@ static bool ota_authorized(httpd_req_t *req)
     return ok;
 }
 
+static esp_err_t portal_ota_begin(size_t size, int slot, char *err, size_t err_len)
+{
+    (void)slot;
+    if (s_ota_active) {
+        snprintf(err, err_len, "another upload is already in progress");
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (part == NULL) {
+        snprintf(err, err_len, "No inactive OTA partition is available");
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (size == 0 || size > part->size) {
+        snprintf(err, err_len, "The uploaded file is empty or larger than the OTA partition");
+        return ESP_ERR_INVALID_SIZE;
+    }
+    esp_ota_handle_t handle = 0;
+    esp_err_t e = esp_ota_begin(part, size, &handle);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(e));
+        snprintf(err, err_len, "Could not prepare the OTA partition");
+        return e;
+    }
+    s_ota_part = part;
+    s_ota_handle = handle;
+    s_ota_size = size;
+    s_ota_received = 0;
+    s_ota_active = true;
+    ESP_LOGI(TAG, "OTA upload start: %u bytes into %s", (unsigned)size, part->label);
+    return ESP_OK;
+}
+
+static esp_err_t portal_ota_write(const uint8_t *data, size_t len)
+{
+    if (!s_ota_active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_ota_received + len > s_ota_size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    esp_err_t e = esp_ota_write(s_ota_handle, data, len);
+    if (e == ESP_OK) {
+        s_ota_received += len;
+    }
+    return e;
+}
+
+static esp_err_t portal_ota_finish(bool *reboot, char *msg, size_t msg_len)
+{
+    *reboot = false;
+    if (!s_ota_active) {
+        snprintf(msg, msg_len, "No upload is in progress");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_ota_received != s_ota_size) {
+        snprintf(msg, msg_len, "The firmware upload did not complete");
+        s_ota_active = false;
+        return ESP_ERR_INVALID_SIZE;
+    }
+    esp_err_t e = esp_ota_end(s_ota_handle);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "OTA image rejected: %s", esp_err_to_name(e));
+        snprintf(msg, msg_len, "The uploaded file is not a valid firmware image for this clock");
+        s_ota_active = false;
+        return e;
+    }
+    e = esp_ota_set_boot_partition(s_ota_part);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(e));
+        snprintf(msg, msg_len, "Could not mark the new firmware for boot");
+        s_ota_active = false;
+        return e;
+    }
+    ESP_LOGI(TAG, "OTA image verified; rebooting into %s", s_ota_part->label);
+    snprintf(msg, msg_len,
+             "The new firmware was verified. The clock is restarting now; the setup network "
+             "will disappear.");
+    *reboot = true;
+    s_ota_active = false;
+    return ESP_OK;
+}
+
+static void portal_ota_abort(void)
+{
+    if (!s_ota_active) {
+        return;
+    }
+    esp_ota_abort(s_ota_handle);
+    s_ota_active = false;
+}
+
 static esp_err_t handle_ota_upload(httpd_req_t *req)
 {
     if (!ota_authorized(req)) {
@@ -599,27 +704,12 @@ static esp_err_t handle_ota_upload(httpd_req_t *req)
         return ESP_OK;
     }
 
-    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
-    if (part == NULL) {
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        send_message_page(req, "Update unavailable",
-                          "No inactive OTA partition is available.", NULL);
-        return ESP_OK;
-    }
-    if (req->content_len == 0 || req->content_len > part->size) {
-        httpd_resp_set_status(req, "400 Bad Request");
-        send_message_page(req, "Image rejected",
-                          "The uploaded file is empty or larger than the OTA partition.", NULL);
-        return ESP_OK;
-    }
-
-    ESP_LOGI(TAG, "OTA upload start: %u bytes into %s", (unsigned)req->content_len, part->label);
-    esp_ota_handle_t handle = 0;
-    esp_err_t err = esp_ota_begin(part, req->content_len, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        send_message_page(req, "Update failed", "Could not prepare the OTA partition.", NULL);
+    char err[128] = {0};
+    esp_err_t e = portal_ota_begin(req->content_len, -1, err, sizeof(err));
+    if (e != ESP_OK) {
+        httpd_resp_set_status(req, e == ESP_ERR_INVALID_SIZE ? "400 Bad Request"
+                                                             : "500 Internal Server Error");
+        send_message_page(req, "Update failed", err, NULL);
         return ESP_OK;
     }
 
@@ -638,17 +728,17 @@ static esp_err_t handle_ota_upload(httpd_req_t *req)
         }
         if (n <= 0) {
             ESP_LOGW(TAG, "OTA upload interrupted with %u bytes left", (unsigned)remaining);
-            esp_ota_abort(handle);
+            portal_ota_abort();
             httpd_resp_set_status(req, "400 Bad Request");
             send_message_page(req, "Upload interrupted",
                               "The firmware upload did not complete.", NULL);
             return ESP_OK;
         }
         timeouts = 0;
-        err = esp_ota_write(handle, s_ota_buf, (size_t)n);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
-            esp_ota_abort(handle);
+        e = portal_ota_write(s_ota_buf, (size_t)n);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "portal_ota_write failed: %s", esp_err_to_name(e));
+            portal_ota_abort();
             httpd_resp_set_status(req, "500 Internal Server Error");
             send_message_page(req, "Update failed",
                               "Could not write the firmware to flash.", NULL);
@@ -657,31 +747,86 @@ static esp_err_t handle_ota_upload(httpd_req_t *req)
         remaining -= (size_t)n;
     }
 
-    err = esp_ota_end(handle);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "OTA image rejected: %s", esp_err_to_name(err));
+    bool reboot = false;
+    char msg[200] = {0};
+    e = portal_ota_finish(&reboot, msg, sizeof(msg));
+    if (e != ESP_OK) {
         httpd_resp_set_status(req, "400 Bad Request");
-        send_message_page(req, "Image rejected",
-                          "The uploaded file is not a valid firmware image for this clock.", NULL);
+        send_message_page(req, "Image rejected", msg, NULL);
         return ESP_OK;
     }
-    err = esp_ota_set_boot_partition(part);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        send_message_page(req, "Update failed",
-                          "Could not mark the new firmware for boot.", NULL);
-        return ESP_OK;
+    send_message_page(req, "Firmware updated", msg, NULL);
+    if (reboot) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
     }
+    return ESP_OK;
+}
 
-    ESP_LOGI(TAG, "OTA image verified; rebooting into %s", part->label);
-    send_message_page(req, "Firmware updated",
-                      "The new firmware was verified. The clock is restarting now; the setup "
-                      "network will disappear.", NULL);
+static esp_err_t handle_recover_http(httpd_req_t *req)
+{
+    esp_err_t err = recovery_prepare_factory_boot();
+    if (err != ESP_OK) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        send_message_page(req, "Recovery failed", "Could not reset the boot selector.", NULL);
+        return ESP_OK;
+    }
+    send_message_page(req, "Recovery mode",
+                      "The boot selector was reset. The clock is restarting into factory "
+                      "recovery; this setup network will disappear.", NULL);
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_restart();
     return ESP_OK;
 }
+
+static void portal_qf_status(char *out, size_t out_len)
+{
+    snprintf(out, out_len, "mode=main-setup http=80 ap=%s", s_ap.ssid);
+}
+
+static bool portal_qf_recover(char *out, size_t out_len)
+{
+    esp_err_t err = recovery_prepare_factory_boot();
+    if (err != ESP_OK) {
+        snprintf(out, out_len, "could not erase otadata: %s", esp_err_to_name(err));
+        return false;
+    }
+    snprintf(out, out_len, "otadata erased; rebooting into factory recovery");
+    return true;
+}
+
+static bool portal_qf_boot_slot(int slot, char *out, size_t out_len)
+{
+    if (slot != 0 && slot != 1) {
+        snprintf(out, out_len, "slot must be 0 or 1");
+        return false;
+    }
+    esp_partition_subtype_t subtype = slot == 0 ? ESP_PARTITION_SUBTYPE_APP_OTA_0
+                                                : ESP_PARTITION_SUBTYPE_APP_OTA_1;
+    const esp_partition_t *part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, subtype, NULL);
+    if (part == NULL) {
+        snprintf(out, out_len, "slot not found");
+        return false;
+    }
+    esp_err_t err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        snprintf(out, out_len, "slot %d rejected: %s", slot, esp_err_to_name(err));
+        return false;
+    }
+    snprintf(out, out_len, "booting ota_%d", slot);
+    return true;
+}
+
+static const qflash_ops_t s_portal_qf_ops = {
+    .status = portal_qf_status,
+    .recover = portal_qf_recover,
+    .boot_slot = portal_qf_boot_slot,
+    .upload_begin = portal_ota_begin,
+    .upload_write = portal_ota_write,
+    .upload_finish = portal_ota_finish,
+    .upload_abort = portal_ota_abort,
+};
 
 static bool register_handlers(void)
 {
@@ -693,6 +838,7 @@ static bool register_handlers(void)
         {.uri = "/favicon.ico", .method = HTTP_GET, .handler = handle_favicon},
         {.uri = "/firmware.bin", .method = HTTP_GET, .handler = handle_firmware_download},
         {.uri = "/ota", .method = HTTP_POST, .handler = handle_ota_upload},
+        {.uri = "/recover", .method = HTTP_POST, .handler = handle_recover_http},
     };
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
         esp_err_t err = httpd_register_uri_handler(s_server, &handlers[i]);
@@ -720,11 +866,16 @@ setup_result_t setup_portal_run(bool first_boot, app_settings_t *updated)
     }
     xEventGroupClearBits(s_events, BIT_SAVED | BIT_ERASED);
 
+    bool qf_started = qflash_start(&s_portal_qf_ops) == ESP_OK;
+    if (!qf_started) {
+        ESP_LOGW(TAG, "QFLASH UDP recovery service unavailable");
+    }
+
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
     config.max_uri_handlers = 10;
-    config.max_open_sockets = 3; /* LWIP_MAX_SOCKETS (6) minus HTTPD's 3 internal sockets */
+    config.max_open_sockets = 3; /* LWIP_MAX_SOCKETS (12) minus HTTPD's 3 internal sockets */
     config.lru_purge_enable = true;
     err = httpd_start(&s_server, &config);
     if (err != ESP_OK || !register_handlers()) {
@@ -733,6 +884,9 @@ setup_result_t setup_portal_run(bool first_boot, app_settings_t *updated)
             httpd_stop(s_server);
             s_server = NULL;
         }
+        if (qf_started) {
+            qflash_stop();
+        }
         vEventGroupDelete(s_events);
         s_events = NULL;
         wifi_ap_close(&s_ap);
@@ -740,6 +894,7 @@ setup_result_t setup_portal_run(bool first_boot, app_settings_t *updated)
         return SETUP_RESULT_ERROR;
     }
 
+    recovery_mark_healthy();
     ui_set_mode_setup(true);
     ui_show_setup(s_ap.ssid, s_ap.password, SETUP_URL);
     ui_hide_overlay();
@@ -786,6 +941,9 @@ setup_result_t setup_portal_run(bool first_boot, app_settings_t *updated)
      * the server and the access point. */
     ESP_LOGI(TAG, "leaving setup mode; stopping web server and setup AP");
     vTaskDelay(pdMS_TO_TICKS(300));
+    if (qf_started) {
+        qflash_stop();
+    }
     httpd_stop(s_server);
     s_server = NULL;
     wifi_ap_close(&s_ap);

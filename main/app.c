@@ -18,6 +18,7 @@
 #include "power.h"
 #include "quota_api.h"
 #include "quota_parse.h"
+#include "recovery.h"
 #include "settings.h"
 #include "setup_portal.h"
 #include "time_sync.h"
@@ -50,6 +51,7 @@ typedef struct {
 } app_ctx_t;
 
 static app_ctx_t s_ctx;
+static uint32_t s_setup_errors;
 
 static int32_t random_jitter_permille(bool positive_only)
 {
@@ -319,17 +321,25 @@ static void enter_setup_mode(bool first_boot)
     s_ctx.connect_failures = 0;
 
     if (result == SETUP_RESULT_SAVED && settings_has_credentials(&s_ctx.settings)) {
+        s_setup_errors = 0;
         ESP_LOGI(TAG, "setup saved; polling now");
         ui_set_status("CONNECT", UI_STATUS_WORKING);
         s_ctx.next_poll_us = now_us();
         s_ctx.setup_error_backoff = false;
     } else if (result == SETUP_RESULT_TIMEOUT) {
+        s_setup_errors = 0;
         /* Keep whatever poll deadline was already scheduled; if it has passed,
          * the main loop polls immediately. */
         ESP_LOGI(TAG, "setup timed out; resuming");
         ui_set_status("RETRY", UI_STATUS_WARN);
         s_ctx.setup_error_backoff = false;
     } else if (result == SETUP_RESULT_ERROR) {
+        s_setup_errors++;
+        ESP_LOGE(TAG, "setup portal failed %" PRIu32 " time(s)", s_setup_errors);
+        if (s_setup_errors >= 2) {
+            ESP_LOGE(TAG, "setup portal unavailable; falling back to factory recovery");
+            recovery_reboot_to_factory();
+        }
         ui_set_status("SETUP ERR", UI_STATUS_ERROR);
         if (!s_ctx.have_snapshot) {
             ui_show_connection("SETUP ERROR", "Could not start the setup Wi-Fi.", UI_STATUS_ERROR);
@@ -341,13 +351,23 @@ static void enter_setup_mode(bool first_boot)
 
 void app_run(void)
 {
-    ESP_ERROR_CHECK(settings_init());
+    esp_err_t init_err = settings_init();
+    if (init_err != ESP_OK) {
+        ESP_LOGE(TAG, "settings init failed: %s; going to factory recovery",
+                 esp_err_to_name(init_err));
+        recovery_reboot_to_factory();
+    }
+    recovery_boot_guard_check();
     ESP_LOGI(TAG, "booting Synthetic quota display (Smart Weather Clock, ESP32-C2)");
     /* A freshly OTA-updated image is pending until it reaches this point; any
      * reboot before this call makes the bootloader roll back to the old slot. */
     esp_ota_mark_app_valid_cancel_rollback();
     settings_load(&s_ctx.settings);
-    bool boot_cycle_setup = settings_boot_cycle_check();
+    boot_cycle_action_t boot_action = settings_boot_cycle_check();
+    if (boot_action == BOOT_CYCLE_RECOVERY) {
+        ESP_LOGW(TAG, "recovery boot-cycle trigger; rebooting into factory recovery");
+        recovery_reboot_to_factory();
+    }
 
     board_display_init();
     ui_init();
@@ -370,10 +390,11 @@ void app_run(void)
 
     uint64_t boot_arm_deadline = now_us() + BOOT_ARM_DELAY_US;
     bool boot_cycle_cleared = false;
+    bool healthy_marked = false;
 
     if (!settings_has_credentials(&s_ctx.settings)) {
         ui_set_status("SETUP", UI_STATUS_WORKING);
-    } else if (boot_cycle_setup) {
+    } else if (boot_action == BOOT_CYCLE_SETUP) {
         ESP_LOGI(TAG, "boot-cycle trigger; opening setup mode");
         ui_set_status("SETUP", UI_STATUS_WORKING);
         enter_setup_mode(false);
@@ -403,6 +424,10 @@ void app_run(void)
         now = now_us();
         if (now >= s_ctx.next_poll_us && settings_has_credentials(&s_ctx.settings)) {
             poll_once();
+            if (!healthy_marked) {
+                recovery_mark_healthy();
+                healthy_marked = true;
+            }
             now = now_us();
             if (s_ctx.force_setup) {
                 s_ctx.force_setup = false;

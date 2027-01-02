@@ -173,11 +173,11 @@ esp_err_t settings_save_provisioning(const char *ssid, const char *password,
     return err;
 }
 
-bool settings_boot_cycle_check(void)
+boot_cycle_action_t settings_boot_cycle_check(void)
 {
     nvs_handle_t nvs;
     if (nvs_open(NS, NVS_READWRITE, &nvs) != ESP_OK) {
-        return false;
+        return BOOT_CYCLE_NONE;
     }
     uint8_t armed = 0;
     uint8_t streak = 0;
@@ -192,11 +192,14 @@ bool settings_boot_cycle_check(void)
         streak = 0;
     }
 
-    bool trigger = false;
-    if (streak >= BOOT_CYCLE_SETUP_THRESHOLD) {
-        trigger = true;
+    boot_cycle_action_t action = BOOT_CYCLE_NONE;
+    if (streak >= BOOT_CYCLE_RECOVERY_THRESHOLD) {
+        action = BOOT_CYCLE_RECOVERY;
         streak = 0;
         armed = 0;
+    } else if (streak >= BOOT_CYCLE_SETUP_THRESHOLD) {
+        action = BOOT_CYCLE_SETUP;
+        armed = 1; /* keep counting if the user keeps power cycling */
     } else {
         armed = 1;
     }
@@ -205,7 +208,7 @@ bool settings_boot_cycle_check(void)
     nvs_set_u8(nvs, KEY_BOOT_STREAK, streak);
     esp_err_t err = nvs_commit(nvs);
     nvs_close(nvs);
-    return err == ESP_OK ? trigger : false;
+    return err == ESP_OK ? action : BOOT_CYCLE_NONE;
 }
 
 void settings_boot_cycle_clear(void)

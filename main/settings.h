@@ -12,6 +12,13 @@
 #define SETTINGS_WIFI_PASS_MAX 63
 #define SETTINGS_API_KEY_MAX 256
 #define BOOT_CYCLE_SETUP_THRESHOLD 2u
+#define BOOT_CYCLE_RECOVERY_THRESHOLD 4u
+
+typedef enum {
+    BOOT_CYCLE_NONE = 0,
+    BOOT_CYCLE_SETUP,
+    BOOT_CYCLE_RECOVERY,
+} boot_cycle_action_t;
 
 typedef struct {
     char wifi_ssid[SETTINGS_WIFI_SSID_MAX + 1];
@@ -34,9 +41,10 @@ esp_err_t settings_save_provisioning(const char *ssid, const char *password,
                                      const char *api_key, uint32_t interval_s);
 esp_err_t settings_clear_credentials(void);
 
-/* Track power cycles shorter than 10 seconds. Returns true when the clock has
- * been power-cycled BOOT_CYCLE_SETUP_THRESHOLD times in a row, which is the
- * buttonless way to force setup mode. */
-bool settings_boot_cycle_check(void);
+/* Track power cycles shorter than 10 seconds. Once the streak reaches
+ * BOOT_CYCLE_SETUP_THRESHOLD it returns SETUP (the buttonless way to force
+ * setup mode); if the cycling continues to BOOT_CYCLE_RECOVERY_THRESHOLD it
+ * returns RECOVERY to reboot into the factory recovery partition. */
+boot_cycle_action_t settings_boot_cycle_check(void);
 /* Called after 10 seconds of uptime to disarm the boot-cycle counter. */
 void settings_boot_cycle_clear(void);

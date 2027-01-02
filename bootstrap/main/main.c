@@ -198,6 +198,7 @@ void app_main(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
+    cfg.max_open_sockets = 2;
     cfg.max_uri_handlers = 4;
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &cfg) != ESP_OK || !register_handlers(server)) {

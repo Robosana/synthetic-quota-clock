@@ -91,7 +91,7 @@ idf.py -p /dev/cu.usbserial-XXXXXXXX flash
 
 `idf.py flash` uses the same esptool reset defaults as the backup script; because the board has no auto-reset wiring, keep GPIO9 held low for the flashing session and power-cycle after it finishes.
 
-The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock, and 26 MHz crystal of this board. `partitions.csv` uses an OTA layout: NVS 0x9000 + 0x6000, phy_init 0xf000 + 0x1000, otadata 0x10000 + 0x2000, ota_0 0x20000 + 0x1f0000, ota_1 0x210000 + 0x1f0000. `idf.py flash` writes `ota_data_initial.bin` at 0x10000 and the app at 0x20000 (ota_0); each OTA slot is ~1.94 MB, leaving 31% free for the ~1.33 MB image.
+The default `sdkconfig.defaults` targets the 4 MB flash, DIO, 60 MHz flash clock, and 26 MHz crystal of this board. `partitions.csv` is an OTA-plus-factory recovery layout: NVS 0x9000 + 0x6000, phy_init 0xf000 + 0x1000, otadata 0x10000 + 0x2000, **factory 0x20000 + 0xc0000** (holds the ~656 KB recovery agent), **ota_0 0xe0000 + 0x180000**, and **ota_1 0x260000 + 0x180000**. Each OTA slot is 1.5 MB for the ~1.33 MB main image. Because the factory partition exists, `idf.py flash` targets it (and warns that the main app is too large for it); the main app is normally installed into an OTA slot over Wi-Fi. For UART recovery use `tools/flash-bootstrap.sh`, which writes the loader into factory and the new partition table, then upload `build/synthetic_quota_clock.bin` over its AP into `ota_0`.
 
 `build/`, `sdkconfig`, and `managed_components/` are not committed. The component manager fetches the pinned dependencies on first configure/build.
 
@@ -105,6 +105,24 @@ On boards with marginal jumper-wire UART connections and no auto-reset wiring, p
 4. Join that network and upload `build/synthetic_quota_clock.bin` in the page. The loader writes the inactive OTA slot, verifies the image, switches the boot slot, and reboots into the real firmware.
 
 The bootstrap holds no Wi-Fi or API credentials. Its access point is open so no display is needed to read a password; install the real firmware promptly. Once the real firmware runs, setup mode is WPA2 as described below.
+
+### Wi-Fi stage-1, factory recovery, and no-hardware recovery paths
+
+The stock firmware exposes an unauthenticated `POST /update_ota` on its open `Smart weather clock` AP (and on the LAN): any unsigned ESP32-C2 image whose filename starts with `SDC2` and is at most 782,336 bytes is written to the inactive stock slot and booted. That is used once to install `stage1/build/quota_stage1.bin` (672 KB), after which every update is Wi-Fi only:
+
+1. Join the stock open AP `Smart weather clock` and check `http://192.168.4.1/version` (`SDC2 V1.2.0`).
+2. Upload the stage-1 loader: `curl -F 'file=@stage1/build/quota_stage1.bin;filename=SDC2_stage1.bin' http://192.168.4.1/update_ota`.
+3. Join the open `SyntheticQuota-Recovery-XXXX` AP. Upload `build/synthetic_quota_clock.bin` with the page at `http://192.168.4.1/` (or `tools/qflash.py flash build/synthetic_quota_clock.bin`). Stage-1 writes the main image raw to the new `ota_1` (0x260000), copies itself into the new `factory` recovery partition (0x20000), writes otadata selecting `ota_1`, and writes the new partition table last. The stock bootloader then boots the main firmware from `ota_1`.
+
+After that, recovery is designed to need no UART or GPIO9 access:
+
+- **Bootloader fallback:** if the selected OTA image is missing or invalid, the bootloader tries the other OTA slot and then the `factory` recovery image.
+- **Boot-loop guard:** the main app increments a counter early in boot and clears it only once a poll completes or the setup portal is serving. After 5 unhealthy boots it erases otadata and restarts into factory recovery.
+- **Power-cycle recovery:** short power cycles within 10 seconds open setup mode (existing trigger); continuing them escalates to factory recovery. The factory agent clears the counters so it cannot bounce straight back.
+- **Setup portal recovery:** from the WPA2 setup page, a **Reboot to recovery** button (`POST /recover`), `tools/qflash.py recover`, or `tools/qflash.py flash` all work even if the web server is not involved. The setup portal also starts the QFLASH UDP service on port 6969.
+- **Factory recovery agent:** boots into an open `SyntheticQuota-Recovery-XXXX` AP with no display dependency. It serves HTTP (`/install`, `/status`) on port 80 with fallbacks 8080/8081 **and** the independent QFLASH UDP service on port 6969. It can install firmware into `ota_0`/`ota_1`, choose the boot slot, or reboot back to factory.
+
+`tools/qflash.py` is the independent UDP client: `status`, `flash <file> [--slot auto|0|1]`, `boot <slot>`, and `recover`. The protocol uses 512-byte block numbers with ACKs and retransmits, and every upload is verified with `esp_image_verify`/`esp_ota_end` before boot selection changes. The factory recovery partition is deliberately kept small and separate from both OTA slots, so a bad main firmware cannot take it out.
 
 ### Memory notes (ESP32-C2 has only 272 KB SRAM)
 
@@ -154,6 +172,8 @@ To erase only the saved Wi-Fi SSID/password and Synthetic API key (the refresh i
 | 3 consecutive Wi-Fi failures | Enter setup mode automatically. |
 | API key rejected (401/403) | Enter setup mode automatically so the key can be corrected. |
 | Two quick power cycles | Enter setup mode (unplug within 10 s of each boot, twice). |
+| Continue quick power cycles | Escalate to factory recovery (open `SyntheticQuota-Recovery-XXXX` AP). |
+| Reboot to recovery (setup page) | Erase otadata and restart into factory recovery. |
 | Erase credentials (setup page) | Remove Wi-Fi and API key, stay in setup mode (saved API key required). |
 | Download firmware (setup page) | Download the running app image (`firmware.bin`) — never NVS or credentials. |
 | Upload firmware (setup page) | Verify and flash a `.bin` into the inactive OTA slot, then reboot (saved API key required). |
@@ -173,12 +193,12 @@ After the first UART flash, the firmware can be downloaded and updated entirely 
 
 ### Firmware access control and credentials
 
-- The firmware endpoints only run while the setup AP is active; there is no OTA server while the clock is polling normally. A normal running clock can be forced into setup mode with the two-quick-power-cycle gesture.
+- The firmware endpoints only run while the setup AP is active; there is no OTA server while the clock is polling normally. A normal running clock can be forced into setup mode with the two-quick-power-cycle gesture, or into the open factory recovery AP by continuing the cycles or by a boot loop. The factory recovery AP is open by design (there is no display in recovery) and serves only firmware installation/status; it stores no credentials.
 - The setup AP is WPA2 with a random 10-character password shown only on the clock's display. Joining it requires seeing the display or knowing that password.
 - **OTA upload requires the saved Synthetic API key.** The key is entered in the Firmware section, sent as an `X-OTA-Key` header over the WPA2 AP, compared on-device with the key saved in NVS, and never rendered back into the page. If no API key is saved yet (first boot) there are no credentials to protect, so upload is allowed without one. This stops someone who only has the setup AP password from flashing arbitrary firmware that reads NVS and exfiltrates the Wi-Fi password or API key.
 - **Erase credentials** also requires the saved API key when one exists, so it cannot be used to drop the key gate and then flash without it.
 - The firmware dump endpoint never touches NVS (0x9000–0xf000) or any other partition; it reads only the running app slot. Even so, the program image itself contains no credentials because the firmware never bakes them in.
-- OTA rollback is enabled (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`): a newly uploaded image is pending until it starts and calls `esp_ota_mark_app_valid_cancel_rollback()` at boot. If it resets/crashes before reaching that point, the bootloader rolls back to the previous slot on the next restart.
+- OTA rollback is enabled in the project bootloader (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`), but the stock bootloader left in place by the Wi-Fi path may not enforce it; the factory recovery partition, boot-loop guard, and power-cycle/`/recover` paths provide the fallback without relying on rollback support. The main app still calls `esp_ota_mark_app_valid_cancel_rollback()`.
 - Physical access to the flash still reveals credentials: NVS is plain flash, and the unpopulated CH340C/UART0 pads or direct flash access remain available to someone with the board in hand. The wireless controls are not a substitute for flash encryption.
 
 ## Display

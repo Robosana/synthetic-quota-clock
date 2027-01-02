@@ -10,9 +10,11 @@ idf_component_register(
         "quota_api.c"
         "power.c"
         "ui.c"
+        "recovery.c"
     INCLUDE_DIRS "."
     REQUIRES
         quota_core
+        qflash
         esp_driver_spi
         esp_driver_ledc
         esp_lcd
