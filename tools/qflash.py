@@ -55,6 +55,7 @@ def cmd_boot(args):
 
 
 def cmd_flash(args):
+    t0 = time.time()
     with open(args.file, "rb") as f:
         data = f.read()
     if not data:
@@ -102,7 +103,9 @@ def cmd_flash(args):
             print(f"{pct}%", file=sys.stderr)
 
     # The last block is ACKed before the device finishes; wait for DONE/ERR.
-    deadline = time.time() + 60.0
+    print(f"upload complete in {time.time() - t0:.1f}s; awaiting finalize result",
+          file=sys.stderr)
+    deadline = time.time() + args.done_timeout
     while time.time() < deadline:
         r = recv_reply(sock, max(0.5, deadline - time.time()))
         if r is None:
@@ -126,6 +129,8 @@ def main():
     p = sub.add_parser("flash", help="upload a firmware image")
     p.add_argument("file")
     p.add_argument("--slot", choices=("auto", "0", "1"), default="auto")
+    p.add_argument("--done-timeout", type=float, default=240.0,
+                   help="seconds to wait for the final DONE/ERR after the last block")
     p.set_defaults(func=cmd_flash)
 
     p = sub.add_parser("recover", help="erase otadata and reboot into factory recovery")

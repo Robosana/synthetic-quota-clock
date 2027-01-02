@@ -143,9 +143,16 @@ static esp_err_t write_asset_verify(uint32_t addr, const uint8_t *data, size_t l
     if (err != ESP_OK) {
         return err;
     }
-    err = esp_flash_write(NULL, data, addr, (uint32_t)len);
-    if (err != ESP_OK) {
-        return err;
+    /* The embedded assets live in flash DROM. esp_flash_write() disables the
+     * flash cache, so the source buffer must be copied to DRAM first. */
+    static uint8_t s_asset_buf[SECTOR_SIZE] __attribute__((aligned(4)));
+    for (size_t off = 0; off < len; off += SECTOR_SIZE) {
+        size_t chunk = len - off < SECTOR_SIZE ? len - off : SECTOR_SIZE;
+        memcpy(s_asset_buf, data + off, chunk);
+        err = esp_flash_write(NULL, s_asset_buf, addr + (uint32_t)off, (uint32_t)chunk);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
     uint8_t check[256];
     for (size_t off = 0; off < len; off += sizeof(check)) {
